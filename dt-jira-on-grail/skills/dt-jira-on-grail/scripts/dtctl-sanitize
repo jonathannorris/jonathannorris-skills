@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""dtctl-sanitize — PII-filtering wrapper around the dtctl CLI.
+
+Thin wrapper that delegates to the shared pii-sanitize engine
+(utils/dt-pii-sanitize) with Jira-on-Grail-specific PII field configuration.
+
+Usage:
+  python3 dtctl-sanitize [dtctl arguments]
+  python3 dtctl-sanitize --sweep    # sanitize result files already in the cache
+"""
+import os
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+script_dir = Path(__file__).parent
+
+os.environ["PII_FIELDS_FILE"] = str(script_dir / "pii-fields.json")
+
+# dtctl spills a large query result to a file and returns only a manifest on
+# stdout, so filtering stdout alone leaves the rows unfiltered on disk for the
+# next `dtctl inspect` to read back raw. Turn on the shared engine's opt-in
+# spilled-result pass, which rewrites those files in place. DTCTL_SANITIZE_SPILL
+# opts out: 0/false/no/off disable the pass and the engine says so on stderr.
+os.environ["PII_SANITIZE_SPILL"] = os.environ.get("DTCTL_SANITIZE_SPILL", "1")
+
+# That pass WRITES, so it is fenced to where dtctl actually spills: its results
+# cache (Go's os.UserCacheDir()/dtctl/results) plus an explicit --spill-to
+# target from this invocation. DTCTL_SANITIZE_SPILL_DIRS (os.pathsep-separated)
+# replaces the cache default for a relocated cache or a test fixture.
+def _cache_root() -> Path:
+    system = platform.system()
+    if system == "Darwin":
+        return Path.home() / "Library" / "Caches"
+    if system == "Windows":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+
+
+os.environ["PII_SANITIZE_SPILL_ALLOW"] = (
+    os.environ.get("DTCTL_SANITIZE_SPILL_DIRS") or str(_cache_root() / "dtctl" / "results")
+)
+os.environ["PII_SANITIZE_SPILL_TARGET_FLAGS"] = "--spill-to"
+
+candidates = [
+    script_dir / "../utils/dt-pii-sanitize/pii-sanitize",
+    script_dir / "../../utils/dt-pii-sanitize/pii-sanitize",
+    script_dir / "../../../utils/dt-pii-sanitize/pii-sanitize",
+    script_dir / "../../../../utils/dt-pii-sanitize/pii-sanitize",
+]
+engine = next((c.resolve() for c in candidates if c.exists()), None)
+if not engine:
+    print("ERROR: pii-sanitize engine not found. Ensure utils/dt-pii-sanitize is available.", file=sys.stderr)
+    sys.exit(1)
+
+args = ["--sweep-spill"] if sys.argv[1:] == ["--sweep"] else sys.argv[1:]
+sys.exit(subprocess.run([sys.executable, str(engine), "dtctl"] + args).returncode)

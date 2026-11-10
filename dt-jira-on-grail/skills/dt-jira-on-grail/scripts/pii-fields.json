@@ -1,0 +1,27 @@
+{
+  "_comment": "PII field blocklist for dtctl-sanitize. The engine reads 'object_keys', 'key_patterns' and 'value_patterns'. 'key_patterns' are matched as regex against every JSON key at every nesting level, in stdout and in spilled result files alike. Free text fields (ticket.title, ticket.description, ticket.comments[].body, ticket.customer_impact) are not stripped here — control exposure via the DQL 'fields' projection instead (see PII Compliance in SKILL.md).",
+
+  "object_keys": [],
+
+  "key_patterns": [
+    "email",
+    "account_id",
+    "author_id",
+    "display_name"
+  ],
+
+  "_value_patterns_comment": "key_patterns match JSON KEYS. Identity values that sit under a generic key are invisible to them — a result manifest reports column statistics as {\"v\": \"<account id>\", \"n\": 84}, where the key is 'v'. These patterns match the VALUE regardless of its key, in both stdout and spilled result files. Person names are still not covered (see Known Limitations in SKILL.md).",
+
+  "value_patterns": [
+    {
+      "_comment": "Atlassian Cloud account id, current form: 6-digit realm, colon, UUID (e.g. 712020:<uuid>). Both forms below were observed in Community Ingest data.",
+      "pattern": "\\b[0-9]{4,10}:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b",
+      "replacement": "[REDACTED_ACCOUNT_ID]"
+    },
+    {
+      "_comment": "Atlassian account id, legacy form: bare 24-char hex. Deliberately broad — a 24-hex token that is not an account id gets redacted too. Over-redaction is the safe failure direction here; git SHAs (7-12 or 40 chars) and Jira numeric ids do not match.",
+      "pattern": "\\b[0-9a-f]{24}\\b",
+      "replacement": "[REDACTED_ACCOUNT_ID]"
+    }
+  ]
+}

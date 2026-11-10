@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""pii-sanitize — shared PII-filtering engine for CLI wrapper scripts.
+
+Invokes a CLI tool, then strips personally identifiable information from the
+output before it reaches the caller (and ultimately the LLM context window).
+
+This script is NOT called directly by users. Each skill provides a thin
+wrapper (e.g. gh-sanitize) that sets PII_FIELDS_FILE and
+calls this engine.
+
+Supports two output modes:
+  JSON  — detected automatically when output starts with [ or {.
+          Recursively deletes known PII fields using the Python json module.
+  Plain — applies regex redaction for emails and identity trailers.
+
+Some CLIs do not put the result on stdout at all: above a size threshold they
+write the rows to a file and return only a manifest describing it. Filtering
+stdout then filters the manifest and leaves the rows on disk untouched, ready
+for the next command to read them back raw. The opt-in spilled-result pass
+(PII_SANITIZE_SPILL) closes that hole — see "Spilled results" below.
+
+Usage (from a wrapper script):
+  import os, subprocess, sys
+  os.environ["PII_FIELDS_FILE"] = "/path/to/pii-fields.json"
+  sys.exit(subprocess.run([sys.executable, "/path/to/pii-sanitize", "gh"] + sys.argv[1:]).returncode)
+
+Or as a standalone:
+  python3 pii-sanitize <cli-command> [--strict] [cli-args...]
+  python3 pii-sanitize <cli-command> --sweep-spill    # sanitize result files
+                                                      # already on disk, run nothing
+
+Environment:
+  PII_FIELDS_FILE     — path to the wrapper's pii-fields.json
+  PII_SANITIZE_STRICT — "1" blocks output when residual PII survives
+  PII_SANITIZE_SPILL  — enables the spilled-result pass. Unset means off: the
+                        pass is opt-in and a CLI that never spills does not set
+                        it. Once set, the value is parsed (1/true/yes/on enable,
+                        0/false/no/off disable, anything else enables and says
+                        so), and every path that ends with the pass disabled
+                        warns, because result files then stay unfiltered.
+  PII_SANITIZE_SPILL_ALLOW
+                      — where the spill pass may WRITE: os.pathsep-separated
+                        directories or files (the CLI's results cache). A result
+                        file the manifest names anywhere else is reported and
+                        left alone, and the run is blocked. Unset means nowhere.
+  PII_SANITIZE_SPILL_TARGET_FLAGS
+                      — CLI flags that name an explicit spill destination
+                        (`--spill-to`); comma-separated. The file such a flag
+                        names in this invocation is allowed as well.
+
+Requirements: Python 3.6+
+"""
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+# ---------------------------------------------------------------------------
+# Resolve PII fields config — set by wrapper or default to sibling file
+# ---------------------------------------------------------------------------
+_SELF_DIR = Path(__file__).parent
+PII_FIELDS_FILE = Path(os.environ.get("PII_FIELDS_FILE") or _SELF_DIR / "pii-fields.json")
+
+
+# ---------------------------------------------------------------------------
+# Recursive PII removal (Python-native, no jq required)
+# ---------------------------------------------------------------------------
+def _remove_pii(value, obj_keys: set, key_patterns: list):
+    """Recursively strip PII fields from a parsed JSON value."""
+    if isinstance(value, list):
+        return [_remove_pii(item, obj_keys, key_patterns) for item in value]
+    if isinstance(value, dict):
+        return {
+            k: _remove_pii(v, obj_keys, key_patterns)
+            for k, v in value.items()
+            if k not in obj_keys
+            and not any(re.search(p, k, re.IGNORECASE) for p in key_patterns)
+        }
+    return value
+
+
+def load_pii_config(fields_file: Path) -> dict:
+    """Read a wrapper's pii-fields.json. A missing file means passthrough."""
+    if not fields_file.exists():
+        print(f"WARNING: PII fields file not found at {fields_file} — using passthrough.", file=sys.stderr)
+        return {}
+    return json.loads(fields_file.read_text())
+
+
+def filter_json_pii(text: str, fields_file: Path, cfg: dict = None) -> str:
+    if cfg is None:
+        cfg = load_pii_config(fields_file)
+    if not cfg:
+        return text
+    obj_keys = set(cfg.get("object_keys", []))
+    key_patterns = cfg.get("key_patterns", [])
+    try:
+        parsed = json.loads(text)
+        cleaned = _remove_pii(parsed, obj_keys, key_patterns)
+        return json.dumps(cleaned, indent=2, ensure_ascii=False)
+    except json.JSONDecodeError:
+        print("WARNING: JSON parse failed — falling back to regex scrubbing.", file=sys.stderr)
+        return text
+
+
+# ---------------------------------------------------------------------------
+# Regex-based PII scrubbing (plain text + safety net)
+# ---------------------------------------------------------------------------
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+!#$&*/=?^`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_TRAILER_RE = re.compile(
+    r"^(Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Reported-by|Tested-by):.*$",
+    re.MULTILINE,
+)
+
+
+def compile_value_patterns(cfg: dict) -> list:
+    """Compile the wrapper's value-level matchers.
+
+    `key_patterns` match JSON KEYS, so an identity that appears as a VALUE under
+    a generic key is invisible to them — a top-K statistic in a result manifest
+    ({"v": "<account id>", "n": 84}) is the case that motivated this. A wrapper
+    declares such shapes in `value_patterns`, each entry either a bare regex
+    string or {"pattern": ..., "replacement": ...}.
+
+    Returns [(compiled_regex, replacement)]; an unusable pattern is reported and
+    skipped rather than aborting the run.
+    """
+    compiled = []
+    for entry in cfg.get("value_patterns", []) or []:
+        if isinstance(entry, dict):
+            pattern = entry.get("pattern")
+            replacement = entry.get("replacement", "[REDACTED]")
+        else:
+            pattern = entry
+            replacement = "[REDACTED]"
+        if not pattern:
+            continue
+        try:
+            compiled.append((re.compile(pattern), replacement))
+        except re.error as exc:
+            print(f"WARNING: ignoring invalid value_pattern {pattern!r} ({exc}).", file=sys.stderr)
+    return compiled
+
+
+def scrub_pii_regex(text: str, value_patterns: list = None) -> str:
+    text = _EMAIL_RE.sub("[REDACTED_EMAIL]", text)
+    text = _TRAILER_RE.sub(lambda m: f"{m.group(1)}: [REDACTED]", text)
+    for pattern, replacement in value_patterns or []:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Spilled results (opt-in, generic)
+# ---------------------------------------------------------------------------
+# A CLI that spills writes the rows to a file and returns a manifest. The
+# manifest names the file; the rows never pass through stdout, so nothing above
+# this point ever sees them. This pass rewrites those files in place.
+#
+# It is opt-in (PII_SANITIZE_SPILL) because it MODIFIES FILES ON DISK, which no
+# other part of this engine does. A wrapper for a CLI that never spills (gh)
+# leaves it off and behaves exactly as before. Two rules keep a write pass safe:
+# it only takes paths the CLI put in its own manifest, never paths that arrived
+# as result rows, and it never reports success for a file it did not rewrite or
+# could not find.
+_SPILL_PATH_KEYS = (
+    "path", "file", "file_path", "filename", "location", "result_file",
+    "result_path", "output", "output_file", "spill_path", "spill_file", "spill_to",
+)
+_SPILL_FORMAT_KEYS = ("format", "spill_format")
+# A descriptor must carry one of these next to the path, so that an unrelated
+# path in the envelope (a config file, a log) is never rewritten.
+_SPILL_CORROBORATING_KEYS = ("rows", "bytes", "format", "spilled", "kind", "records")
+# Keys that hold the CLI's RESULT ROWS. The walk never descends into them and
+# never reads a path out of them: a path that came back as query data is chosen
+# by the queried system, not by the CLI, and this pass writes to disk.
+_SPILL_DATA_KEYS = ("records", "rows", "data", "items", "results", "sample_rows", "values", "top")
+# A `kind` saying the rows are NOT on disk. Used only to keep "the CLI kept no
+# file" from being reported as "the file is missing".
+_NO_FILE_KIND_HINTS = ("summary", "record", "inline", "none", "empty")
+_TRUE_VALUES = ("1", "true", "yes", "y", "on", "enable", "enabled")
+_FALSE_VALUES = ("0", "false", "no", "n", "off", "disable", "disabled")
+_STRUCTURED_FORMATS = ("jsonl", "ndjson", "json")
+_REGEX_ONLY_FORMATS = ("csv", "tsv")
+# Binary containers. Their bytes cannot be rewritten with the standard library,
+# and a text-regex pass over them would corrupt the file while reporting success.
+_BINARY_FORMATS = ("parquet", "avro", "orc", "arrow", "feather")
+# The only file extensions the undeclared-key fallback may take. A descriptor
+# string that names an existing file with any other extension is not a result
+# file, whatever manifest keys sit beside it.
+_SPILL_EXTENSIONS = _STRUCTURED_FORMATS + _REGEX_ONLY_FORMATS + _BINARY_FORMATS
+_HELP_FLAGS = ("-h", "--help")
+
+
+def spill_allowlist(raw, target_flags, cli_args: list) -> list:
+    """Resolve where the spill pass may write.
+
+    `raw` is PII_SANITIZE_SPILL_ALLOW (os.pathsep-separated directories or
+    files); `target_flags` is PII_SANITIZE_SPILL_TARGET_FLAGS, the CLI flags
+    that name an explicit destination, read out of this invocation's arguments
+    in both `--flag X` and `--flag=X` form. Everything is resolved, so a
+    symlinked cache directory fences the directory the files actually live in.
+    """
+    entries = [e for e in (raw or "").split(os.pathsep) if e.strip()]
+    flags = [f.strip() for f in (target_flags or "").split(",") if f.strip()]
+    args = list(cli_args or [])
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        for flag in flags:
+            if arg == flag and i + 1 < len(args):
+                entries.append(args[i + 1])
+            elif arg.startswith(flag + "="):
+                entries.append(arg[len(flag) + 1:])
+    out = []
+    for entry in entries:
+        try:
+            resolved = Path(entry).expanduser().resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if resolved not in out:
+            out.append(resolved)
+    return out
+
+
+def _within_allowed(resolved: Path, allowed: list) -> bool:
+    """Is `resolved` one of the allowed files, or inside one of the allowed directories?"""
+    for root in allowed:
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+def is_help_invocation(cli_args: list) -> bool:
+    """Did the caller ask the CLI for help? Such a run executes nothing that spills."""
+    args = list(cli_args or [])
+    if args and args[0] == "help":
+        return True
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg in _HELP_FLAGS:
+            return True
+    return False
+
+
+def spill_search_scope(payload):
+    """Narrow the spill walk to the CLI's own result descriptor.
+
+    A result file is named by the CLI in its manifest. Row DATA the CLI returned
+    is not a place to take a filesystem path from: this pass WRITES, and a path
+    that arrives as query data is chosen by the queried system. So when the
+    envelope carries a `result`, only that is searched, and the walk below never
+    descends into the keys that hold rows.
+    """
+    if isinstance(payload, dict) and "result" in payload:
+        return payload["result"]
+    return payload
+
+
+def _declares_rows_on_disk(node: dict) -> bool:
+    """Does this descriptor claim the CLI wrote the rows to a file?
+
+    Used only to decide whether "I found no file here" is silence or a failure.
+    A kind that says the rows are not on disk (dtctl's "summary-only", "records")
+    answers no, so a CLI that deliberately kept no file is never reported as a
+    file this engine failed to find.
+    """
+    if _kind_says_no_file(node):
+        return False
+    kind = node.get("kind")
+    kind = kind.lower() if isinstance(kind, str) else ""
+    return bool(node.get("spilled")) or "file" in kind or "spill" in kind
+
+
+def _kind_says_no_file(node: dict) -> bool:
+    """Does the descriptor's `kind` state that the rows were NOT written to disk?"""
+    kind = node.get("kind")
+    kind = kind.lower() if isinstance(kind, str) else ""
+    return any(hint in kind for hint in _NO_FILE_KIND_HINTS)
+
+
+def find_spill_files(payload, allowed: list = None, _depth: int = 0):
+    """Walk a CLI result descriptor for results the CLI wrote to disk.
+
+    Returns (found, unresolved):
+      found      — [(resolved Path, declared_format_or_None)] in walk order,
+                   de-duplicated. Paths are RESOLVED, so a symlinked result file
+                   sanitizes the file that actually holds the rows.
+      unresolved — reasons a declared result could not be located. A caller must
+                   treat a non-empty list as failure: "there was no spill file"
+                   and "the CLI says there is one and I cannot see it" produce
+                   the same silence, and only one of them is safe.
+
+    Two fences keep a write pass from touching the wrong file. A dict qualifies
+    as a descriptor only when it carries a corroborating manifest key, and every
+    resolved path must sit inside `allowed` (the CLI's results cache, or the
+    explicit destination it was invoked with) — a manifest key beside a config
+    file's path is not permission to rewrite the config file. A declared path
+    outside the fence is a failure the caller must report; a fallback candidate
+    outside it is simply not the result file.
+    """
+    found = []
+    unresolved = []
+    seen = set()
+    allowed = list(allowed or [])
+
+    def note(reason):
+        if reason not in unresolved:
+            unresolved.append(reason)
+
+    def take(candidate: str, node: dict):
+        """Try one path string. Returns (status, detail) — status 'found' or not."""
+        try:
+            path = Path(candidate).expanduser()
+            if not path.is_file():
+                return "missing", "names no existing file"
+            resolved = path.resolve()
+        except (OSError, ValueError) as exc:
+            # A path the OS refused to answer for is NOT a path this engine may
+            # call clean, so the reason travels back to the caller.
+            return "error", f"could not be examined ({exc})"
+        if not _within_allowed(resolved, allowed):
+            return "outside", (
+                "lies outside the allowed spill locations "
+                f"({os.pathsep.join(str(a) for a in allowed) or 'none configured — set PII_SANITIZE_SPILL_ALLOW'})"
+            )
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            fmt = next(
+                (node[k] for k in _SPILL_FORMAT_KEYS if isinstance(node.get(k), str)),
+                None,
+            )
+            found.append((resolved, fmt.lower() if fmt else None))
+        return "found", ""
+
+    def walk(node, depth):
+        if depth > 12:
+            return
+        if isinstance(node, list):
+            for item in node:
+                walk(item, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        if any(k in node for k in _SPILL_CORROBORATING_KEYS):
+            located = False
+            declared = False
+            problems = []
+            for key in _SPILL_PATH_KEYS:
+                value = node.get(key)
+                if not (isinstance(value, str) and value):
+                    continue
+                declared = True
+                status, detail = take(value, node)
+                if status == "found":
+                    located = True
+                else:
+                    problems.append(f"{key}={value!r} {detail}")
+            if not declared and not _kind_says_no_file(node):
+                # The CLI may name the file under a key this engine has never
+                # seen (a rename on the CLI side must not silently switch the
+                # protection off). A string in the descriptor that IS an
+                # existing file with a spill extension, inside the allowed
+                # locations, is that file. Row data is excluded here, so this
+                # cannot be steered by query results; a string that is not such
+                # a path (a config file, a query text, a tenant id) is simply
+                # not a path — no complaint either way. A descriptor whose kind
+                # says the rows are not on disk (`summary`) names no file at
+                # all, so nothing is searched for.
+                for key, value in node.items():
+                    if key in _SPILL_DATA_KEYS or not (isinstance(value, str) and value):
+                        continue
+                    if Path(value).suffix.lstrip(".").lower() not in _SPILL_EXTENSIONS:
+                        continue
+                    if take(value, node)[0] == "found":
+                        located = True
+            # Complaints only matter when NOTHING in this descriptor resolved: a
+            # manifest that carries both `path` and a bare `filename` has one
+            # real file and one string that is not a path, and that is a clean
+            # run, not a failure.
+            if not located:
+                for problem in problems:
+                    note(problem)
+                if not problems and _declares_rows_on_disk(node):
+                    note("the envelope declares a result written to disk, and this engine could not locate the file")
+        for key, value in node.items():
+            if key in _SPILL_DATA_KEYS:
+                continue
+            walk(value, depth + 1)
+
+    walk(payload, _depth)
+    return found, unresolved
+
+
+def manifest_sidecars(path: Path):
+    """Sidecar files a spilled result may be accompanied by on disk.
+
+    dtctl writes q-<id>.manifest.json next to q-<id>.jsonl; the sidecar repeats
+    the column statistics, so it carries the same identities as the rows.
+    """
+    candidates = [path.with_suffix(".manifest.json"), Path(str(path) + ".manifest.json")]
+    out = []
+    for candidate in candidates:
+        try:
+            if candidate == path or not candidate.is_file():
+                continue
+            resolved = candidate.resolve()
+        except (OSError, ValueError):
+            continue
+        if resolved != path and resolved not in out:
+            out.append(resolved)
+    return out
+
+
+def _atomic_rewrite(path: Path, render, label: str) -> bool:
+    """Replace `path` with what `render(fh)` writes, atomically.
+
+    Writes a temp file in the same directory, copies the original's permission
+    bits onto it, then os.replace()s it over the original — a reader either sees
+    the old file or the new one, never a half-written one.
+    """
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        tmp_fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".pii-tmp")
+    except OSError as exc:
+        print(f"WARNING [{label}]: cannot prepare a rewrite of {path} ({exc}). File left UNSANITIZED.", file=sys.stderr)
+        return False
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            render(handle)
+        os.chmod(str(tmp_path), mode)
+        os.replace(str(tmp_path), str(path))
+        return True
+    except (OSError, UnicodeError, ValueError) as exc:
+        print(f"WARNING [{label}]: failed to rewrite {path} ({exc}). File left UNSANITIZED.", file=sys.stderr)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def sanitize_spill_file(path: Path, fmt, cfg: dict, value_patterns: list, label: str) -> bool:
+    """Sanitize one result file in place. False = the file is NOT sanitized.
+
+    Never returns True for a file it did not actually rewrite: a caller that
+    treats True as "clean" must be able to trust it.
+    """
+    obj_keys = set(cfg.get("object_keys", []))
+    key_patterns = cfg.get("key_patterns", [])
+    fmt = (fmt or path.suffix.lstrip(".")).lower()
+
+    if fmt in _BINARY_FORMATS:
+        # Binary container. openpyxl-style parsing is out of scope for a stdlib-only
+        # engine, and a regex pass over the bytes would corrupt the file without
+        # reliably removing anything. Refuse loudly instead of reporting success.
+        print(
+            f"WARNING [{label}]: {path} is {fmt}, a binary format this engine CANNOT sanitize. "
+            f"The file still contains unfiltered data — delete it or re-run the query with a text spill format.",
+            file=sys.stderr,
+        )
+        return False
+
+    if not os.access(str(path), os.R_OK):
+        print(f"WARNING [{label}]: cannot read {path}. File left UNSANITIZED.", file=sys.stderr)
+        return False
+
+    if fmt in ("jsonl", "ndjson"):
+        unparsed = [0]
+
+        def render(out):
+            with path.open("r", encoding="utf-8", errors="replace") as source:
+                for line in source:
+                    if not line.strip():
+                        out.write(line)
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        # Not a JSON record — the structural pass cannot apply, so
+                        # this line gets the regex pass only.
+                        unparsed[0] += 1
+                        out.write(scrub_pii_regex(line, value_patterns))
+                        continue
+                    cleaned = _remove_pii(parsed, obj_keys, key_patterns)
+                    out.write(scrub_pii_regex(json.dumps(cleaned, ensure_ascii=False), value_patterns) + "\n")
+
+        ok = _atomic_rewrite(path, render, label)
+        if ok and unparsed[0]:
+            print(
+                f"WARNING [{label}]: {unparsed[0]} line(s) in {path} were not JSON — "
+                f"those lines got the regex pass only, no field stripping.",
+                file=sys.stderr,
+            )
+        return ok
+
+    if fmt == "json":
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            print(f"WARNING [{label}]: cannot read {path} ({exc}). File left UNSANITIZED.", file=sys.stderr)
+            return False
+        try:
+            cleaned = json.dumps(_remove_pii(json.loads(text), obj_keys, key_patterns), ensure_ascii=False, indent=2)
+        except json.JSONDecodeError:
+            print(
+                f"WARNING [{label}]: {path} is declared JSON but does not parse — "
+                f"applying the regex pass only, no field stripping.",
+                file=sys.stderr,
+            )
+            cleaned = text
+        body = scrub_pii_regex(cleaned, value_patterns)
+        return _atomic_rewrite(path, lambda out: out.write(body + ("\n" if not body.endswith("\n") else "")), label)
+
+    if fmt in _REGEX_ONLY_FORMATS:
+        # Regex pass ONLY. This is not structural: a CSV column named
+        # "assignee.email" is not dropped, and identities that the regexes do not
+        # match (person names, ids of an undeclared shape) survive in the file.
+        # Structural stripping would mean rewriting the header and every row's
+        # column offsets, which is a separate change.
+        def render(out):
+            with path.open("r", encoding="utf-8", errors="replace") as source:
+                for line in source:
+                    out.write(scrub_pii_regex(line, value_patterns))
+
+        return _atomic_rewrite(path, render, label)
+
+    print(
+        f"WARNING [{label}]: {path} has unrecognised format {fmt!r} — not sanitized. "
+        f"Treat the file as containing unfiltered data.",
+        file=sys.stderr,
+    )
+    return False
+
+
+# How many candidate starts the envelope scan will try. Output carrying more
+# structural characters than this before its first decodable value is no longer
+# a banner in front of an envelope; hitting the cap without a decode is reported
+# as unreadable, never as clean.
+_MAX_ENVELOPE_STARTS = 256
+
+
+def _envelope_starts(raw: str, limit: int = _MAX_ENVELOPE_STARTS) -> list:
+    """Ascending offsets of every `{` and `[` in `raw`, at most `limit` of them."""
+    out = []
+    for i, ch in enumerate(raw):
+        if ch in "{[":
+            out.append(i)
+            if len(out) == limit:
+                break
+    return out
+
+
+def read_cli_envelope(raw: str):
+    """Recover the CLI's JSON envelope from stdout. Returns (payload, readable).
+
+    A plain `json.loads` is not enough. A CLI is free to print a deprecation or
+    version banner ahead of its envelope, and that leading text alone makes the
+    whole document unparseable while the envelope behind it still names a file
+    on disk. So retry from every structural character, not from the first `{`
+    and the first `[` alone: a banner may itself contain a brace, and stopping
+    at that one would report an envelope sitting further down as unreadable.
+
+    Among the candidates that decode, prefer one that consumes the rest of the
+    input. A banner comes before its envelope, so the value ending at EOF is the
+    envelope; an earlier fragment that happens to decode (a `[1, 2]` inside the
+    banner text) is not, and returning it would let this pass believe it had
+    read the envelope and skip the file the real one named. Decoding just the
+    first value keeps trailing text from sinking it either way.
+
+    `readable` separates the two ways parsing ends without a payload:
+
+      * No `{` or `[` anywhere. There is no envelope, so the CLI named no file,
+        so there is nothing this pass could have missed. Plain-text output
+        (`--help`, a bare error line) lands here and must stay allowed.
+      * A `{` or `[` at the start of a line, and no value decodes. The output
+        *looks* like an envelope this pass cannot read (a truncated document,
+        a corrupted one), so a spilled file may well be named inside it.
+        Nothing was verified and the caller must not proceed.
+
+    Brackets in the middle of a line do not make prose an envelope. A CLI's
+    help text says `dtctl [command]` and `dtctl query [flags]`; those decode to
+    nothing, and blocking on them told the caller a result file was on disk
+    when no command had run at all. A JSON document a CLI prints starts at a
+    line start, banner or not, so that is where an unreadable envelope has to
+    start too.
+    """
+    try:
+        return json.loads(raw), True
+    except json.JSONDecodeError:
+        pass
+    starts = _envelope_starts(raw)
+    if not starts:
+        return None, True
+    decoder = json.JSONDecoder()
+    fallback = []
+    for start in starts:
+        try:
+            payload, end = decoder.raw_decode(raw, start)
+        except ValueError:
+            continue
+        if not raw[end:].strip():
+            return payload, True
+        if not fallback:
+            fallback.append(payload)
+    if fallback:
+        return fallback[0], True
+    if any(_at_line_start(raw, start) for start in starts):
+        return None, False
+    return None, True
+
+
+def _at_line_start(raw: str, index: int) -> bool:
+    """Is `raw[index]` the first non-blank character on its line?"""
+    line_start = raw.rfind("\n", 0, index) + 1
+    return not raw[line_start:index].strip(" \t\r")
+
+
+def sanitize_spilled_results(raw: str, cfg: dict, value_patterns: list, label: str, allowed: list = None) -> bool:
+    """Sanitize every result file named by the CLI's stdout envelope.
+
+    Returns False if any discovered file could not be sanitized, if the envelope
+    declared a result on disk that could not be located, and if the output could
+    not be read as an envelope at all. A pass that found nothing where the CLI
+    said there was something has not verified anything, so it must not answer
+    the same way as a clean run.
+    """
+    payload, readable = read_cli_envelope(raw)
+    if not readable:
+        print(
+            f"WARNING [{label}]: the CLI's output could not be read as a JSON envelope, "
+            f"so a result file named inside it could be neither found nor sanitized. "
+            f"Treat any result file from this run as UNSANITIZED.",
+            file=sys.stderr,
+        )
+        return False
+    if payload is None:
+        return True
+    found, unresolved = find_spill_files(spill_search_scope(payload), allowed)
+    all_ok = True
+    for reason in unresolved:
+        print(
+            f"WARNING [{label}]: {reason}. Treat any result file from this run as UNSANITIZED.",
+            file=sys.stderr,
+        )
+        all_ok = False
+    done = set()
+    for path, fmt in found:
+        for target, target_fmt in [(path, fmt)] + [(s, "json") for s in manifest_sidecars(path)]:
+            key = str(target.resolve())
+            if key in done:
+                continue
+            done.add(key)
+            all_ok = sanitize_spill_file(target, target_fmt, cfg, value_patterns, label) and all_ok
+    return all_ok
+
+
+def sweep_spill_dirs(allowed: list, cfg: dict, value_patterns: list, label: str) -> int:
+    """Sanitize every result file already sitting in the allowed spill locations.
+
+    The spill pass covers runs made through the wrapper from now on; files a
+    direct CLI call or an older wrapper left behind are still raw. This walks
+    the allowed directories (files listed directly are taken as they are),
+    rewrites every file with a spill extension the same way a fresh spill is
+    rewritten, and reports the ones it cannot handle. Returns a process exit
+    code: 0 when every file it found is sanitized, 1 otherwise.
+    """
+    if not allowed:
+        print(f"ERROR [{label}]: nothing to sweep — PII_SANITIZE_SPILL_ALLOW names no location.", file=sys.stderr)
+        return 1
+    targets = []
+    for root in allowed:
+        if root.is_file():
+            targets.append(root)
+            continue
+        if not root.is_dir():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(str(root)):
+            for name in sorted(filenames):
+                path = Path(dirpath) / name
+                if name.endswith(".pii-tmp") or path.suffix.lstrip(".").lower() not in _SPILL_EXTENSIONS:
+                    continue
+                if path.is_file():
+                    targets.append(path)
+    done, failed = 0, 0
+    for path in targets:
+        if sanitize_spill_file(path, None, cfg, value_patterns, label):
+            done += 1
+        else:
+            failed += 1
+    print(
+        f"[{label}] swept {', '.join(str(a) for a in allowed)}: "
+        f"{done} file(s) sanitized, {failed} could not be (see warnings above).",
+        file=sys.stderr,
+    )
+    return 1 if failed else 0
+
+
+def spill_pass_enabled(raw, label: str) -> bool:
+    """Decide whether the spilled-result pass runs, from PII_SANITIZE_SPILL.
+
+    Unset means off, silently: the pass is opt-in and a wrapper for a CLI that
+    never spills simply does not set it. Once a wrapper HAS set it the value is
+    parsed rather than compared to the literal "1" — someone typing `true` to
+    turn the protection on must not turn it off instead — and any value that
+    leaves the pass disabled is announced, because from that point the CLI's
+    result files stay unfiltered on disk.
+    """
+    if raw is None:
+        return False
+    value = raw.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        print(
+            f"WARNING [{label}]: the spilled-result pass is DISABLED (PII_SANITIZE_SPILL={raw!r}). "
+            f"Result files this CLI writes to disk stay unfiltered.",
+            file=sys.stderr,
+        )
+        return False
+    print(
+        f"WARNING [{label}]: unrecognised PII_SANITIZE_SPILL={raw!r} — enabling the spilled-result "
+        f"pass. Use 0/false/no/off to disable it.",
+        file=sys.stderr,
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Strict-mode residual PII check
+# ---------------------------------------------------------------------------
+def check_residual_pii(output: str, cli_name: str, value_patterns: list = None) -> bool:
+    """Strict mode's last line: nothing the wrapper knows how to redact may survive.
+
+    Emails and every declared value pattern (account ids) are checked, so a
+    residual identity of either shape blocks the output.
+    """
+    residual = None
+    if _EMAIL_RE.search(output):
+        residual = "email address"
+    else:
+        for pattern, _replacement in value_patterns or []:
+            if pattern.search(output):
+                residual = f"value matching {pattern.pattern!r}"
+                break
+    if residual:
+        print(
+            f"ERROR [{cli_name}-sanitize --strict]: Residual {residual} detected in output. Blocking.",
+            file=sys.stderr,
+        )
+        print("[OUTPUT BLOCKED — residual PII detected. Re-run with explicit --json field selection to avoid PII fields.]")
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+def pii_sanitize_run(cli_cmd: str, cli_args: list, strict: bool = False, fields_file: Path = PII_FIELDS_FILE) -> int:
+    label = f"{cli_cmd}-sanitize"
+    cfg = load_pii_config(fields_file)
+    value_patterns = compile_value_patterns(cfg)
+    allowed = spill_allowlist(
+        os.environ.get("PII_SANITIZE_SPILL_ALLOW"),
+        os.environ.get("PII_SANITIZE_SPILL_TARGET_FLAGS"),
+        cli_args,
+    )
+
+    # Maintenance mode: sanitize what is already on disk, run nothing.
+    if cli_args and cli_args[0] == "--sweep-spill":
+        return sweep_spill_dirs(allowed, cfg, value_patterns, label)
+
+    # Validate CLI is installed
+    import shutil
+    if not shutil.which(cli_cmd):
+        print(f"ERROR: {cli_cmd} is not installed.", file=sys.stderr)
+        return 1
+
+    # Capture CLI output
+    result = subprocess.run([cli_cmd] + cli_args, capture_output=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    raw = result.stdout.decode(errors="replace")
+
+    # Results the CLI wrote to disk are sanitized BEFORE anything is printed, so
+    # the caller never receives a path to an unsanitized file. This runs on a
+    # FAILED run too: a CLI that spilled and then exited non-zero left the same
+    # rows on disk, and its error envelope carries the path that reads them back.
+    # A help invocation runs nothing that spills, so it is not a spilled run.
+    spill_ok = True
+    if spill_pass_enabled(os.environ.get("PII_SANITIZE_SPILL"), label) and not is_help_invocation(cli_args):
+        spill_ok = sanitize_spilled_results(raw, cfg, value_patterns, label, allowed)
+
+    # Detect JSON output and filter
+    stripped = raw.lstrip()
+    if stripped.startswith(("{", "[")):
+        filtered = filter_json_pii(raw, fields_file, cfg)
+    else:
+        filtered = raw
+
+    filtered = scrub_pii_regex(filtered, value_patterns)
+
+    # A wrapper that opts into the spill pass has declared that result files
+    # matter. Failing to sanitize one is then an error in its own right, not a
+    # warning printed above the manifest that names the file — strict or not.
+    if not spill_ok:
+        print(
+            f"ERROR [{label}]: a spilled result file could not be sanitized (see warnings above). Blocking.",
+            file=sys.stderr,
+        )
+        print("[OUTPUT BLOCKED — an unsanitized result file is on disk. Do not read it; re-run with a text spill format.]")
+        return result.returncode or 1
+
+    if result.returncode != 0:
+        print(filtered, end="", file=sys.stderr)
+        return result.returncode
+
+    if strict and not check_residual_pii(filtered, cli_cmd, value_patterns):
+        return 1
+
+    print(filtered, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Usage: python3 pii-sanitize <cli-command> [--strict] [cli-args...]", file=sys.stderr)
+        sys.exit(1)
+
+    cli = sys.argv[1]
+    args = sys.argv[2:]
+
+    strict = os.environ.get("PII_SANITIZE_STRICT") == "1"
+    if args and args[0] == "--strict":
+        strict = True
+        args = args[1:]
+
+    fields = Path(os.environ.get("PII_FIELDS_FILE") or PII_FIELDS_FILE)
+    sys.exit(pii_sanitize_run(cli, args, strict=strict, fields_file=fields))
