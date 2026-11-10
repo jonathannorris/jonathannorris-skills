@@ -1,0 +1,9 @@
+{
+  "name": "dt-help-channels",
+  "description": "Pick the right Dynatrace internal Slack help channel for a delivery, infra, platform, or Heimdall access question and draft a short ready-to-paste message.",
+  "author": {
+    "name": "Jonathan Norris",
+    "email": "jonathan@devcycle.com"
+  },
+  "version": "1.0.0"
+}
