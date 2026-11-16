@@ -145,6 +145,12 @@
       "source": "./vendor/cloudflare-security-audit-skill",
       "category": "security",
       "strict": false
+    },
+    {
+      "name": "fm-team-holidays",
+      "description": "Add the year's Austria and Canada public holidays to the Team Feature Managment Outlook group calendar, using the Dynatrace Global Holiday Calendar pages as the source.",
+      "source": "./fm-team-holidays",
+      "category": "productivity"
     }
   ]
 }
