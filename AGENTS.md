@@ -175,6 +175,29 @@ OpenCode and Cursor have no equivalent step — skills in `~/.config/opencode/sk
 
 ---
 
+## Vendoring a third-party skill
+
+Public skills from other authors (for example `mattpocock/skills`, `cloudflare/security-audit-skill`) are added as git submodules under `vendor/`, not copied and not installed with `npx skills add` or into `~/.claude/skills`. Review the upstream repo (SKILL.md and any scripts) before adding it.
+
+```bash
+git submodule add https://github.com/<owner>/<repo> vendor/<repo>
+```
+
+Then register it like a first-party skill, with these differences:
+
+- **marketplace.json:** point `source` at `./vendor/<repo>`. If the upstream repo has no `.claude-plugin/plugin.json`, add `"strict": false` so the marketplace entry acts as the manifest; Claude Code auto-discovers `skills/<name>/SKILL.md`. With no `version`, the plugin cache is keyed by the submodule commit, so bumping the submodule refreshes it.
+- **OpenCode and Cursor:** symlink the upstream skill directory (not a copy), so reference files come along: `ln -s ~/git/skills/vendor/<repo>/skills/<name> ~/.config/opencode/skills/<name>` and the same for `~/.cursor/skills/<name>`.
+- **Don't edit vendored files.** To update: `git submodule update --remote vendor/<repo>`, review the diff, commit the new pointer, then `claude plugin marketplace update jonathan-skills`.
+
+Currently vendored:
+
+| Submodule | Plugin name | Skills |
+|---|---|---|
+| `vendor/mattpocock-skills` | `mattpocock-skills` | several (`tdd`, `diagnose`, `grill-me`, ...) |
+| `vendor/cloudflare-security-audit-skill` | `security-audit` | `security-audit` |
+
+---
+
 ## Checklist for a new skill
 
 - [ ] `<name>/skills/<name>/SKILL.md` written with frontmatter + "When to use" section

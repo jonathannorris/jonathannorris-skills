@@ -138,6 +138,13 @@
       "description": "Pick the right Dynatrace internal Slack help channel for a delivery, infra, platform, or Heimdall access question and draft a short ready-to-paste message.",
       "source": "./dt-help-channels",
       "category": "productivity"
+    },
+    {
+      "name": "security-audit",
+      "description": "Cloudflare's multi-phase security audit skill with independently verified, machine-readable findings",
+      "source": "./vendor/cloudflare-security-audit-skill",
+      "category": "security",
+      "strict": false
     }
   ]
 }
