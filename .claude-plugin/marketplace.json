@@ -151,6 +151,12 @@
       "description": "Add the year's Austria and Canada public holidays to the Team Feature Managment Outlook group calendar, using the Dynatrace Global Holiday Calendar pages as the source.",
       "source": "./fm-team-holidays",
       "category": "productivity"
+    },
+    {
+      "name": "dt-bughunt",
+      "description": "Scan a codebase for application security vulnerabilities and file findings as Jira Vulnerability issues.",
+      "source": "./dt-bughunt",
+      "category": "security"
     }
   ]
 }
