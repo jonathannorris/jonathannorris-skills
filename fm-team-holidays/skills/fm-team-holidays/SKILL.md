@@ -20,20 +20,21 @@ Source pages (Dynatrace Employee Universe on SharePoint):
 - Current year: `https://dynatrace.sharepoint.com/sites/EmployeeUniverse/SitePages/Global-Holiday-Calendar.aspx`
 - Specific year: `https://dynatrace.sharepoint.com/sites/EmployeeUniverse/SitePages/Global-Holiday-Calendar-<year>.aspx` (2025 and 2027 exist; check the unsuffixed page if a year's page isn't found)
 
-Find them with the M365 connector's `sharepoint_search` ("Global Holiday Calendar <year>") and read with `read_resource`. Pull the Austria and Canada sections.
+Find them with the M365 connector's `sharepoint_search` ("Global Holiday Calendar <year>") and read with `read_resource`. Pull the Austria and Canada sections, plus the **Wellbeing Days** section (`#wellbeing-days` anchor on the year's page). If the connector can't return that section, ask the user for a screenshot of it.
 
 Rules for the list:
 
 - Skip Quebec-only days (the Canadian team is around Toronto and Halifax).
 - A day observed in both countries (Christmas, New Year's Day, etc.) becomes one event with both flags.
 - Canadian events list which provinces observe them (for example "Statutory in ON and NS" or "Federal; not a stat in ON").
+- Wellbeing Days are company-wide Fridays (four in 2027). Each Friday is listed with a Sunday marked "Israel & KSA only"; skip the Sundays. They apply to both countries, so use both flags.
 - Show the combined list to the user and get approval before creating anything.
 
 ## Step 2: Event format
 
-- Title: flag(s) plus holiday name, nothing else for the country marker. `🇦🇹 Ascension Day`, `🇨🇦 Canada Day`, `🇦🇹🇨🇦 Christmas Day`.
+- Title: flag(s) plus holiday name, nothing else for the country marker. `🇦🇹 Ascension Day`, `🇨🇦 Canada Day`, `🇦🇹🇨🇦 Christmas Day`, `🇦🇹🇨🇦 Wellbeing Day`.
 - All day, Show as **Free**, Reminder **Don't remind me**.
-- Body: Canadian province details where relevant, then the Dynatrace holiday calendar page link for that event's year.
+- Body: Canadian province details where relevant, then the Dynatrace holiday calendar page link for that event's year. Wellbeing Days use `Dynatrace Wellbeing Day: company-wide day off.` and link the page's `#wellbeing-days` anchor.
 - Calendar: **Team Feature Managment** (group mailbox `Team_Sepia@dynatrace.com`; formerly "Team Sepia").
 
 ## Step 3: Create the events in Outlook web
@@ -53,5 +54,5 @@ Gotchas:
 
 ## Step 4: Verify and set next year's reminder
 
-- Page through each month in the calendar and collect event aria-labels containing 🇦🇹 or 🇨🇦; compare against the approved list (date, all day, Free).
+- Page through each month in the calendar ("Go to next month" button) and collect event aria-labels containing 🇦🇹 or 🇨🇦; compare against the approved list (date, all day, Free).
 - Create an all-day event on the user's personal calendar for the same date next year, titled `Update Team FM calendar with <next year> AT/CA holidays`, reminder 9:00 AM that day, body pointing at this skill.
