@@ -157,6 +157,12 @@
       "description": "Scan a codebase for application security vulnerabilities and file findings as Jira Vulnerability issues.",
       "source": "./dt-bughunt",
       "category": "security"
+    },
+    {
+      "name": "product-film",
+      "description": "Make a showreel-grade product film in code with Remotion, built on the product's own design system, components and voice.",
+      "source": "./product-film",
+      "category": "productivity"
     }
   ]
 }

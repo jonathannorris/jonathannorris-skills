@@ -1,0 +1,9 @@
+{
+  "name": "product-film",
+  "description": "Make a showreel-grade product film in code with Remotion, built on the product's own design system, components and voice.",
+  "author": {
+    "name": "Jonathan Norris",
+    "email": "jonathan@devcycle.com"
+  },
+  "version": "1.0.0"
+}
